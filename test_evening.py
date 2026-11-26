@@ -97,6 +97,35 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([chat["id"] for chat in self.store.destinations(True)], [-42])
         self.assertNotIn(-42, [call.args[0] for call in self.telegram.send.await_args_list])
 
+    async def test_editor_start_opens_evening_menu_with_inline_buttons(self):
+        with patch.dict("os.environ", {"BOT_TOKEN": "fake-token", "CHANNEL_ID": "@fake-channel"}):
+            from main import route_combined_update
+
+        async def tap(button):
+            update = {"callback_query": {"id": "click", "from": {"id": 12},
+                                         "message": {"chat": {"id": 12}}, "data": button["callback_data"]}}
+            await route_combined_update(update, 12, self.app, self.telegram)
+
+        start = {"message": {"from": {"id": 12}, "chat": {"id": 12}, "text": "/start"}}
+        with patch("main.requests.post") as request:
+            await route_combined_update(start, 12, self.app, self.telegram)
+        start_button = request.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(start_button["text"], "Вечерние сводки")
+
+        self.app.source_post.return_value = None
+        await tap(start_button)
+        buttons = [row[0] for row in self.telegram.send.await_args.args[2]]
+        self.assertEqual([button["text"] for button in buttons],
+                         ["Основной выпуск", "Проверить дополнение", "Получатели"])
+        await tap(buttons[0])
+        self.assertIn("Жду сегодняшний вечерний пост", self.telegram.send.await_args.args[1])
+        await tap(buttons[1])
+        response = self.telegram.send.await_args.args[1]
+        self.assertIn("после появления основного", response)
+        self.assertNotIn("06:00", response)
+        await tap(buttons[2])
+        self.assertIn("списке получателей", self.telegram.send.await_args.args[1])
+
     async def test_trigger_creates_only_owner_preview_and_reuses_draft_after_restart(self):
         self.app.source_post.return_value = None
         self.assertIsNone(await self.app.refresh(self.today, notify=True))

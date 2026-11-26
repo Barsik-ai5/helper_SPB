@@ -25,8 +25,10 @@ MSK = timezone(timedelta(hours=3))
 POLL_SECONDS = 60
 MIN_HOUR = 17
 FOLLOWUP_END_HOUR = 6
-EVENING_COMMANDS = {"/evening", "/summary", "/update", "/destinations"}
-EVENING_CALLBACKS = {"approve", "revoke", "send", "cancel", "scan", "redo", "edit", "skip", "dest", "select"}
+EVENING_COMMANDS = {"/evening": "menu", "/summary": "summary", "/update": "scan", "/destinations": "destinations"}
+EVENING_CALLBACKS = {"approve", "revoke", "send", "cancel", "redo", "edit", "skip", "dest", "select"} | set(
+    EVENING_COMMANDS.values()
+)
 
 
 def message_command(message):
@@ -280,7 +282,8 @@ class Evening:
         night = active_followup_date(moment())
         base = self.store.draft(night.isoformat()) if night else None
         if not base:
-            await self.tell("Сначала дождись основного черновика. Дополнения доступны до 06:00 МСК.")
+            await self.tell("Дополнение можно проверить после появления основного вечернего черновика.",
+                            [[button("Основной выпуск", "summary"), button("Меню", "menu")]])
             return
         try:
             post = await self.followup_post(base)
@@ -290,7 +293,8 @@ class Evening:
             await self.tell("Источник сейчас недоступен. Попробуй проверить дополнение позже.")
             return
         if not draft:
-            await self.tell("Нового дополнения к этому выпуску пока нет.")
+            await self.tell("Нового дополнения к этому выпуску пока нет.",
+                            [[button("Проверить ещё раз", "scan"), button("Меню", "menu")]])
         elif draft["state"] == "skipped":
             await self.tell("Это дополнение уже пропущено.")
         elif self.store.frozen(draft["night"]) and draft["fingerprint"] != post[2]:
@@ -346,8 +350,34 @@ class Evening:
             approved = chat["approved"]
             label = f'{"Отключить" if approved else "Разрешить"} · {chat["title"][:45]}'
             rows.append([button(label, f'{"revoke" if approved else "approve"}:{chat["id"]}')])
-        await self.tell("Одобри получателей здесь. В тестовом режиме можно включить один групповой чат."
-                        if rows else "Добавь бота в тестовый чат. После этого чат появится в списке.", rows)
+        text = ("Одобри получателей здесь. В тестовом режиме можно включить один групповой чат."
+                if rows else "Добавь бота в чат, чтобы он появился в списке получателей.")
+        await self.tell(text, rows + [[button("Меню", "menu")]])
+
+    async def show_menu(self):
+        await self.tell("Вечерние сводки", [
+            [button("Основной выпуск", "summary")],
+            [button("Проверить дополнение", "scan")],
+            [button("Получатели", "destinations")],
+        ])
+
+    async def show_summary(self):
+        draft = await self.refresh(moment().date())
+        if draft and draft["state"] == "ready":
+            await self.preview(draft)
+            self.store.once(f'preview:{draft["night"]}:{draft["fingerprint"]}')
+        else:
+            text = "Выпуск на сегодня пропущен." if draft else "Жду сегодняшний вечерний пост источника."
+            await self.tell(text, [[button("Меню", "menu")]])
+
+    async def navigate(self, action):
+        handlers = {
+            "menu": self.show_menu,
+            "summary": self.show_summary,
+            "scan": self.check_followup,
+            "destinations": self.list_destinations,
+        }
+        await handlers[action]()
 
     def pending_targets(self, night):
         targets = self.store.destinations(True)
@@ -454,8 +484,8 @@ class Evening:
         except APIError:
             pass
         action, _, value = callback.get("data", "").partition(":")
-        if action == "scan":
-            await self.check_followup()
+        if action in EVENING_COMMANDS.values():
+            await self.navigate(action)
             return
         if action in {"approve", "revoke"} and re.fullmatch(r"-\d+", value):
             if action == "approve" and not self.store.approve(int(value), self.config.test_mode):
@@ -503,19 +533,9 @@ class Evening:
             return
         text = message.get("text", "").strip()
         command = message_command(message)
-        if command in {"/start", "/evening"}:
-            await self.tell("Вечерний помощник.\n/summary — основной выпуск\n/update — проверить дополнение\n/destinations — получатели")
-        elif command == "/destinations":
-            await self.list_destinations()
-        elif command == "/summary":
-            draft = await self.refresh(moment().date())
-            if draft and draft["state"] == "ready":
-                await self.preview(draft)
-                self.store.once(f'preview:{draft["night"]}:{draft["fingerprint"]}')
-            else:
-                await self.tell("Выпуск на сегодня пропущен." if draft else "Жду сегодняшний вечерний прогноз.")
-        elif command == "/update":
-            await self.check_followup()
+        action = "menu" if command == "/start" else EVENING_COMMANDS.get(command)
+        if action:
+            await self.navigate(action)
         elif self.is_edit_reply(message):
             tag, _ = self.edit_target
             draft = self.store.usable_draft(tag)

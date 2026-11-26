@@ -6,7 +6,9 @@ import time
 import requests
 from html import escape
 from dotenv import load_dotenv
-from evening import BotAPI, Config, EVENING_CALLBACKS, EVENING_COMMANDS, message_command, open_evening, poll_bot
+from evening import (
+    BotAPI, Config, EVENING_CALLBACKS, EVENING_COMMANDS, button, message_command, open_evening, poll_bot,
+)
 
 load_dotenv()
 
@@ -163,12 +165,12 @@ def handle_message(msg: dict, *, evening_menu=False):
     entities = msg.get("entities") or msg.get("caption_entities") or []
 
     if raw_text.strip() == "/start":
-        greeting = "✅ Бот-редактор Дозор.ру (СПб) V3 активен!\nОтправь или перешли пост."
+        payload = {"chat_id": chat_id, "text": "✅ Бот-редактор Дозор.ру (СПб) V3 активен!\nОтправь или перешли пост."}
         if evening_menu:
-            greeting += "\n\nВечерние сводки — /evening"
+            payload["reply_markup"] = {"inline_keyboard": [[button("Вечерние сводки", "menu")]]}
         requests.post(
             f"{API_URL}/sendMessage",
-            json={"chat_id": chat_id, "text": greeting},
+            json=payload,
             timeout=10
         )
         return
