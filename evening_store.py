@@ -114,6 +114,7 @@ class Store:
 
     def consume_confirmation(self, nonce, now):
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT * FROM confirmations WHERE nonce=? AND expires>?", (nonce, now)
             ).fetchone()
@@ -121,13 +122,25 @@ class Store:
                 self.db.execute("DELETE FROM confirmations WHERE nonce=?", (nonce,))
         return row
 
-    def delivery(self, night, chat, state, message_id=None):
+    def begin_delivery(self, night, version, chat):
         with self.db:
-            self.db.execute("""
-                INSERT INTO deliveries VALUES (?, ?, ?, ?)
+            result = self.db.execute("""
+                INSERT INTO deliveries (night, destination, state)
+                SELECT draft.night, target.id, 'sending'
+                FROM drafts AS draft CROSS JOIN destinations AS target
+                WHERE draft.night=? AND draft.version=? AND draft.state='ready'
+                    AND target.id=? AND target.available=1 AND target.approved=1
                 ON CONFLICT(night,destination) DO UPDATE
-                SET state=excluded.state, message_id=excluded.message_id
-            """, (night, chat, state, message_id))
+                SET state='sending', message_id=NULL WHERE deliveries.state='rejected'
+            """, (night, version, chat))
+            return result.rowcount == 1
+
+    def finish_delivery(self, night, chat, state, message_id=None):
+        with self.db:
+            self.db.execute(
+                "UPDATE deliveries SET state=?, message_id=? WHERE night=? AND destination=? AND state='sending'",
+                (state, message_id, night, chat),
+            )
 
     def once(self, key):
         with self.db:

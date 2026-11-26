@@ -277,10 +277,20 @@ class Evening:
             await self.tell("Это вчерашний черновик. Открой текущий выпуск через /summary.")
             return
         try:
-            current = await self.refresh(today)
+            current = self.store.draft(plan["night"])
+            if current and self.store.frozen(plan["night"]):
+                original = await self.source_post(today)
+                if not original or original[2] != current["fingerprint"]:
+                    await self.tell("Оригинал изменился после первой отправки. Дополнительная отправка отменена.")
+                    return
+            else:
+                current = await self.refresh(today)
         except Exception as error:
             LOG.warning("Проверка перед отправкой: %s", type(error).__name__)
             await self.tell("Не удалось сверить оригинал прогноза. Отправка отменена, открой /summary и попробуй снова.")
+            return
+        if moment().date() != today:
+            await self.tell("Начался новый день по Москве. Отправка этого выпуска отменена.")
             return
         if not current or current["state"] != "ready" or current["version"] != plan["version"]:
             await self.tell("Черновик изменился. Подтверди актуальную версию.")
@@ -291,19 +301,18 @@ class Evening:
         body = publication_html(current["body"])
         outcomes = []
         for dest in json.loads(plan["destinations"]):
-            if dest not in names:
+            if dest not in names or not self.store.begin_delivery(plan["night"], plan["version"], dest):
                 outcomes.append("Пропущен получатель, который уже получил выпуск или больше не одобрен.")
                 continue
-            self.store.delivery(plan["night"], dest, "sending")
             try:
                 result = await self.telegram.send(dest, body, markup_html=True)
             except APIError as error:
                 rejected = error.code is not None and 400 <= error.code < 500
-                self.store.delivery(plan["night"], dest, "rejected" if rejected else "unknown")
+                self.store.finish_delivery(plan["night"], dest, "rejected" if rejected else "unknown")
                 description = "Telegram отклонил отправку, можно повторить" if rejected else "Доставка не подтверждена. Проверь чат вручную"
                 outcomes.append(f"{names[dest]} — {description}.")
             else:
-                self.store.delivery(plan["night"], dest, "sent", result["message_id"])
+                self.store.finish_delivery(plan["night"], dest, "sent", result["message_id"])
                 outcomes.append(f"{names[dest]} — опубликовано.")
         await self.tell("\n".join(outcomes))
 

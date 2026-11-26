@@ -1,11 +1,11 @@
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from evening import APIError, Evening, moment, publication_html
+from evening import APIError, MSK, BotAPI, Evening, moment, publication_html
 from evening_rules import format_body, night_key, read_notice, render
 from evening_store import Store
 
@@ -119,6 +119,71 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         await self.app.deliver(nonce)
         self.assertEqual([row["id"] for row in self.app.pending_targets(self.night)], [-42])
         self.assertTrue(self.store.frozen(self.night))
+
+    async def test_separate_database_connections_cannot_reserve_same_delivery(self):
+        self.approve()
+        draft = await self.app.refresh(self.today)
+        other = Store(self.path)
+        self.addCleanup(other.db.close)
+        self.assertTrue(self.store.begin_delivery(self.night, draft["version"], -42))
+        self.assertFalse(other.begin_delivery(self.night, draft["version"], -42))
+        self.store.finish_delivery(self.night, -42, "rejected")
+        self.assertTrue(other.begin_delivery(self.night, draft["version"], -42))
+        self.assertFalse(self.store.begin_delivery(self.night, draft["version"], -42))
+
+    async def test_raw_telegram_updates_drive_full_admin_flow(self):
+        at = datetime(2026, 11, 25, 21, 17, tzinfo=MSK)
+        photo = SimpleNamespace(file_unique_id="example-photo")
+        forecast = SimpleNamespace(
+            date=at, id=1019, caption="❗️⚠️ Прогноз обстановки на ночь с 25 на 26 ноября", photo=photo,
+        )
+        notices = [
+            SimpleNamespace(date=at + timedelta(minutes=8), caption=None,
+                            text="Ленинградская область: опасность по БПЛА"),
+            SimpleNamespace(date=at - timedelta(minutes=20), caption=None,
+                            text="Ленинградская область: отбой опасности по БПЛА"),
+        ]
+
+        async def history(channel, **kwargs):
+            if channel == "daily":
+                self.assertEqual(kwargs["offset_date"], at)
+            for item in (notices if channel == "daily" else [forecast]):
+                yield item
+
+        calls = []
+
+        def bot_api(url, json, **_):
+            result = Mock()
+            calls.append((url.rsplit("/", 1)[-1], json))
+            result.json.return_value = {"ok": True, "result": {"message_id": len(calls)}}
+            return result
+
+        app = Evening(self.config, self.store, BotAPI("fake-token"), SimpleNamespace(get_chat_history=history))
+
+        async def callback(data):
+            await app.update({"callback_query": {"id": "ok", "from": {"id": 12},
+                                                  "message": {"chat": {"id": 12}}, "data": data}})
+
+        with patch("evening.moment", return_value=at), patch("evening.requests.post", side_effect=bot_api):
+            await app.update({"my_chat_member": {"chat": {"id": -42, "type": "supergroup", "title": "Друзья"},
+                                                 "new_chat_member": {"status": "member"}, "from": {"id": 12}}})
+            await callback("approve:-42")
+            await app.update({"message": {"from": {"id": 12}, "chat": {"id": 12}, "text": "/summary"}})
+            preview = calls[-1][1]
+            self.assertIn("сообщалось об отбое", preview["text"])
+            self.assertIn("/1019", preview["text"])
+            await callback(preview["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            await callback(calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            nonce = calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            self.assertFalse(any(m == "sendMessage" and p["chat_id"] == -42 for m, p in calls))
+            await callback(nonce)
+            await callback(nonce)
+
+        sent = [p for m, p in calls if m == "sendMessage" and p["chat_id"] == -42]
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0]["text"].startswith("⚪ "))
+        self.assertNotIn("/1019", sent[0]["text"])
+        self.assertEqual(sent[0]["parse_mode"], "HTML")
 
 
 if __name__ == "__main__":
