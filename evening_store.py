@@ -102,6 +102,12 @@ class Store:
         ).fetchone()
         return delivery is None or delivery["state"] == "rejected"
 
+    def published_messages(self, night):
+        return {row["destination"]: row["message_id"] for row in self.db.execute(
+            "SELECT destination,message_id FROM deliveries WHERE night=? AND state='sent'",
+            (night,),
+        )}
+
     def confirm(self, draft, destinations, now):
         nonce = secrets.token_urlsafe(9)
         with self.db:

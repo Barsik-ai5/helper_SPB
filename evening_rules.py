@@ -9,6 +9,12 @@ HEADING = re.compile(
     r"(?:\s+([а-я]+))?\s+на\s+(\d{1,2})\s+([а-я]+)\b",
     re.IGNORECASE,
 )
+FOLLOWUP_HEADING = re.compile(
+    r"^[^\w]*(?:доп(?:олнительный|\.)?\s*прогноз|"
+    r"дополнение\s+к\s+(?:вечернему\s+|ночному\s+)?прогнозу|"
+    r"(?:обновление|уточнение)\s+(?:вечернего\s+|ночного\s+)?прогноза)\b",
+    re.IGNORECASE,
+)
 REGIONS = {
     "Санкт-Петербург": r"санкт[-‑ ]петербург\w*|\bспб\b",
     "Ленинградская область": r"ленинградск\w*\s+обл\w*|ленобласт\w*",
@@ -50,6 +56,11 @@ SOURCE_NOTE = (
     "На предстоящую ночь вышел отдельный прогноз источника. Его оценка предварительная.",
     "Вышел вечерний прогноз источника. К нему стоит относиться как к предварительной оценке.",
 )
+FOLLOWUP_INTRO = (
+    "Дополнение к вечерней сводке по Санкт-Петербургу и Ленинградской области.",
+    "Дополнение к вечерней сводке. Новые сообщения об оповещениях.",
+    "Дополнение к вечернему выпуску по Петербургу, Ленобласти и соседним регионам.",
+)
 
 
 def night_key(caption: str, published: date) -> str | None:
@@ -69,6 +80,14 @@ def night_key(caption: str, published: date) -> str | None:
     return published.isoformat()
 
 
+def is_followup(caption: str, evening: date) -> bool:
+    heading = caption.replace("\u200b", "").replace("\ufeff", "").lstrip().splitlines()
+    if not heading or not FOLLOWUP_HEADING.match(heading[0]):
+        return False
+    dated = re.search(r"\bна\s+ночь\s+с\s+\d", heading[0], flags=re.I)
+    return not dated or night_key("Прогноз обстановки " + heading[0][dated.start():], evening) is not None
+
+
 def read_notice(text: str) -> tuple[str, str] | None:
     """Extract a single region and event type, discarding the original message."""
     text = " ".join(text.casefold().replace("ё", "е").split())
@@ -84,14 +103,18 @@ def read_notice(text: str) -> tuple[str, str] | None:
     return None
 
 
-def format_body(facts: dict[str, str], stamp: str, style: int) -> str:
-    lines = [INTRO[style], f"Подборка сообщений по состоянию на {stamp} МСК."]
+def format_body(facts: dict[str, str], stamp: str, style: int, followup=False) -> str:
+    title = (FOLLOWUP_INTRO if followup else INTRO)[style]
+    lines = [title, f"Подборка сообщений по состоянию на {stamp} МСК."]
     local = [f"{region} — {facts[region]}." for region in tuple(REGIONS)[:2] if region in facts]
     nearby = [f"{region} — {facts[region]}." for region in tuple(REGIONS)[2:] if region in facts]
     lines.append("\nСПб и Ленобласть\n" + ("\n".join(local) if local else "В подборке нет отдельных оповещений по СПб и ЛО."))
     if nearby:
         lines.append("\nСоседние регионы\n" + "\n".join(nearby))
-    lines.append("\n" + SOURCE_NOTE[style])
+    if followup:
+        lines.append("\nВышло дополнение к вечернему прогнозу.")
+    else:
+        lines.append("\n" + SOURCE_NOTE[style])
     return "\n".join(lines)
 
 

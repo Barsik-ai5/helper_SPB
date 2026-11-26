@@ -10,23 +10,42 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 
 import requests
 
-from evening_rules import LINK, format_body, night_key, read_notice, render
+from evening_rules import LINK, format_body, is_followup, night_key, read_notice, render
 from evening_store import Store
 
 LOG = logging.getLogger("evening")
 MSK = timezone(timedelta(hours=3))
 POLL_SECONDS = 60
 MIN_HOUR = 17
+FOLLOWUP_END_HOUR = 6
 
 
 def moment():
     return datetime.now(MSK)
+
+
+def active_followup_date(now):
+    if now.hour < FOLLOWUP_END_HOUR:
+        return now.date() - timedelta(days=1)
+    return now.date() if now.hour >= MIN_HOUR else None
+
+
+def draft_is_open(key, now):
+    day, separator, _ = key.partition("~")
+    current = active_followup_date(now) if separator else now.date()
+    return current is not None and day == current.isoformat()
+
+
+def source_details(post, published, caption):
+    photo_id = post.photo.file_unique_id if post.photo else ""
+    fingerprint = hashlib.sha256(f"{caption}\n{photo_id}".encode()).hexdigest()
+    return post.id, published, fingerprint
 
 
 @dataclass(frozen=True)
@@ -95,12 +114,14 @@ class BotAPI:
     async def call(self, method, **payload):
         return await asyncio.to_thread(self._call, method, payload)
 
-    async def send(self, chat_id, text, rows=None, markup_html=False):
+    async def send(self, chat_id, text, rows=None, markup_html=False, reply_to=None):
         payload = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
         if rows:
             payload["reply_markup"] = {"inline_keyboard": rows}
         if markup_html:
             payload["parse_mode"] = "HTML"
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to}
         return await self.call("sendMessage", **payload)
 
 
@@ -162,13 +183,14 @@ class Evening:
     async def tell(self, text, rows=None):
         return await self.telegram.send(self.config.owner, text, rows)
 
-    async def history_facts(self, source_date):
+    async def history_facts(self, source_date, since=None):
+        start = since or source_date.replace(hour=0, minute=0, second=0, microsecond=0)
         facts = {}
         async for item in self.reader.get_chat_history(self.config.federal, offset_date=source_date):
             if not item.date:
                 continue
             time_posted = datetime.fromtimestamp(item.date.timestamp(), MSK)
-            if time_posted.date() < source_date.date():
+            if time_posted < start:
                 break
             if time_posted > source_date:
                 continue
@@ -187,9 +209,67 @@ class Evening:
                 break
             caption = str(post.caption or post.text or "")
             if local.date() == day and post.photo and night_key(caption, day):
-                fingerprint = hashlib.sha256(f"{caption}\n{post.photo.file_unique_id}".encode()).hexdigest()
-                return post.id, local, fingerprint
+                return source_details(post, local, caption)
         return None
+
+    async def followup_post(self, base, requested=None):
+        evening = date.fromisoformat(base["night"])
+        start = datetime.fromisoformat(f'{evening}T{base["stamp"]}').replace(tzinfo=MSK)
+        end = (start + timedelta(days=1)).replace(hour=FOLLOWUP_END_HOUR, minute=0)
+
+        def matches(post):
+            if not post or not post.date or post.id <= base["post_id"]:
+                return None
+            published = datetime.fromtimestamp(post.date.timestamp(), MSK)
+            caption = str(post.caption or post.text or "")
+            if start <= published < end and is_followup(caption, evening):
+                return source_details(post, published, caption)
+            return None
+
+        if requested is not None:
+            return matches(await self.reader.get_messages(self.config.source, requested))
+        async for post in self.reader.get_chat_history(self.config.source):
+            if post.id <= base["post_id"]:
+                break
+            result = matches(post)
+            if result:
+                return result
+        return None
+
+    async def refresh_followup(self, base, post):
+        post_id, published, fingerprint = post
+        key = f'{base["night"]}~{post_id}'
+        current = self.store.draft(key)
+        if current and (current["fingerprint"] == fingerprint or current["state"] == "skipped" or self.store.frozen(key)):
+            return current
+        start = datetime.fromisoformat(f'{base["night"]}T{base["stamp"]}').replace(tzinfo=MSK)
+        facts = await self.history_facts(published, since=start)
+        stamp = published.strftime("%H:%M")
+        style = await asyncio.to_thread(pick_style, self.config, facts)
+        body = format_body(facts, stamp, style, followup=True)
+        return self.store.put_draft(key, post_id, fingerprint, facts, stamp, body, style)
+
+    async def check_followup(self):
+        night = active_followup_date(moment())
+        base = self.store.draft(night.isoformat()) if night else None
+        if not base:
+            await self.tell("Сначала дождись основного черновика. Дополнения доступны до 06:00 МСК.")
+            return
+        try:
+            post = await self.followup_post(base)
+            draft = await self.refresh_followup(base, post) if post else None
+        except Exception as error:
+            LOG.warning("Проверка дополнения: %s", type(error).__name__)
+            await self.tell("Источник сейчас недоступен. Попробуй проверить дополнение позже.")
+            return
+        if not draft:
+            await self.tell("Нового дополнения к этому выпуску пока нет.")
+        elif draft["state"] == "skipped":
+            await self.tell("Это дополнение уже пропущено.")
+        elif self.store.frozen(draft["night"]) and draft["fingerprint"] != post[2]:
+            await self.tell("Источник изменил уже отправленное дополнение. Повторной отправки нет.")
+        else:
+            await self.preview(draft)
 
     async def refresh(self, day, notify=False):
         key = day.isoformat()
@@ -225,8 +305,11 @@ class Evening:
         if not self.store.frozen(draft["night"]):
             rows.extend([[button("Перефразировать", "redo:" + tag), button("Редактировать", "edit:" + tag)],
                          [button("Пропустить выпуск", "skip:" + tag)]])
+        rows.append([button("Проверить дополнение", "scan")])
         label = "ТЕСТ · черновик" if self.config.test_mode else "Черновик"
-        await self.tell(f'{label}, {draft["night"]} · v{draft["version"]}\n\n'
+        day, _, supplement = draft["night"].partition("~")
+        edition = " · дополнение" if supplement else ""
+        await self.tell(f'{label}, {day}{edition} · v{draft["version"]}\n\n'
                         f'{render(draft["body"])}\n\nОригинал для сверки: '
                         f'https://t.me/{self.config.source}/{draft["post_id"]}', rows)
 
@@ -243,13 +326,18 @@ class Evening:
         targets = self.store.destinations(True)
         if self.config.test_mode and (len(targets) != 1 or targets[0]["kind"] == "channel"):
             return []
+        parent, separator, _ = night.partition("~")
+        if separator:
+            sent = self.store.published_messages(parent)
+            targets = [chat for chat in targets if chat["id"] in sent]
         return [chat for chat in targets if self.store.can_send(night, chat["id"])]
 
     async def choose_targets(self, draft):
         tag = f'{draft["night"]}:{draft["version"]}'
         targets = self.pending_targets(draft["night"])
         if not targets:
-            await self.tell("Нет доступных получателей для этого выпуска. Проверь /destinations.")
+            await self.tell("Дополнение можно отправить только туда, где уже опубликован основной выпуск."
+                            if "~" in draft["night"] else "Нет доступных получателей для этого выпуска. Проверь /destinations.")
             return
         rows = [[button(chat["title"][:54], f'select:{tag}:{chat["id"]}')] for chat in targets]
         if len(targets) > 1:
@@ -272,25 +360,36 @@ class Evening:
         if not plan:
             await self.tell("Подтверждение уже использовано или истекло.")
             return
-        today = moment().date()
-        if plan["night"] != today.isoformat():
-            await self.tell("Это вчерашний черновик. Открой текущий выпуск через /summary.")
+        key = plan["night"]
+        if not draft_is_open(key, moment()):
+            await self.tell("Время отправки этого выпуска истекло.")
             return
+        day, _, supplement = key.partition("~")
+        parent = self.store.draft(day)
         try:
-            current = self.store.draft(plan["night"])
-            if current and self.store.frozen(plan["night"]):
-                original = await self.source_post(today)
+            current = self.store.draft(key)
+            if supplement:
+                original = await self.followup_post(parent, requested=int(supplement)) if parent else None
+                if not original:
+                    await self.tell("Оригинал дополнения больше не найден. Отправка отменена.")
+                    return
+                if current and self.store.frozen(key) and original[2] != current["fingerprint"]:
+                    await self.tell("Источник изменил уже отправленное дополнение. Повторной отправки нет.")
+                    return
+                current = await self.refresh_followup(parent, original)
+            elif current and self.store.frozen(key):
+                original = await self.source_post(date.fromisoformat(day))
                 if not original or original[2] != current["fingerprint"]:
                     await self.tell("Оригинал изменился после первой отправки. Дополнительная отправка отменена.")
                     return
             else:
-                current = await self.refresh(today)
+                current = await self.refresh(date.fromisoformat(day))
         except Exception as error:
             LOG.warning("Проверка перед отправкой: %s", type(error).__name__)
             await self.tell("Не удалось сверить оригинал прогноза. Отправка отменена, открой /summary и попробуй снова.")
             return
-        if moment().date() != today:
-            await self.tell("Начался новый день по Москве. Отправка этого выпуска отменена.")
+        if not draft_is_open(key, moment()):
+            await self.tell("Время отправки этого выпуска истекло.")
             return
         if not current or current["state"] != "ready" or current["version"] != plan["version"]:
             await self.tell("Черновик изменился. Подтверди актуальную версию.")
@@ -298,6 +397,7 @@ class Evening:
                 await self.preview(current)
             return
         names = {chat["id"]: chat["title"] for chat in self.pending_targets(plan["night"])}
+        parent_messages = self.store.published_messages(day) if supplement else {}
         body = publication_html(current["body"])
         outcomes = []
         for dest in json.loads(plan["destinations"]):
@@ -305,7 +405,8 @@ class Evening:
                 outcomes.append("Пропущен получатель, который уже получил выпуск или больше не одобрен.")
                 continue
             try:
-                result = await self.telegram.send(dest, body, markup_html=True)
+                reply = {"reply_to": parent_messages[dest]} if supplement else {}
+                result = await self.telegram.send(dest, body, markup_html=True, **reply)
             except APIError as error:
                 rejected = error.code is not None and 400 <= error.code < 500
                 self.store.finish_delivery(plan["night"], dest, "rejected" if rejected else "unknown")
@@ -314,7 +415,7 @@ class Evening:
             else:
                 self.store.finish_delivery(plan["night"], dest, "sent", result["message_id"])
                 outcomes.append(f"{names[dest]} — опубликовано.")
-        await self.tell("\n".join(outcomes))
+        await self.tell("\n".join(outcomes), [[button("Проверить дополнение", "scan")]])
 
     async def callback(self, callback):
         message = callback.get("message") or {}
@@ -326,6 +427,9 @@ class Evening:
         except APIError:
             pass
         action, _, value = callback.get("data", "").partition(":")
+        if action == "scan":
+            await self.check_followup()
+            return
         if action in {"approve", "revoke"} and re.fullmatch(r"-\d+", value):
             if action == "approve" and not self.store.approve(int(value), self.config.test_mode):
                 await self.tell("Получатель недоступен. В тестовом режиме разрешён один групповой чат.")
@@ -344,7 +448,7 @@ class Evening:
             return
         tag, _, destination = value.rpartition(":") if action == "select" else (value, "", "")
         draft = self.store.usable_draft(tag)
-        if not draft or draft["night"] != moment().date().isoformat():
+        if not draft or not draft_is_open(draft["night"], moment()):
             await self.tell("Эта версия устарела. Открой /summary.")
             return
         night = draft["night"]
@@ -363,7 +467,8 @@ class Evening:
         else:
             facts = json.loads(draft["facts"])
             style = await asyncio.to_thread(pick_style, self.config, facts, draft["style"])
-            await self.preview(self.store.edit(night, format_body(facts, draft["stamp"], style), style))
+            body = format_body(facts, draft["stamp"], style, followup="~" in night)
+            await self.preview(self.store.edit(night, body, style))
 
     async def message(self, message):
         if (message.get("from", {}).get("id") != self.config.owner
@@ -372,7 +477,7 @@ class Evening:
         text = message.get("text", "").strip()
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
         if command == "/start":
-            await self.tell("Вечерний помощник.\n/summary — текущий выпуск\n/destinations — получатели")
+            await self.tell("Вечерний помощник.\n/summary — основной выпуск\n/update — проверить дополнение\n/destinations — получатели")
         elif command == "/destinations":
             await self.list_destinations()
         elif command == "/summary":
@@ -382,10 +487,12 @@ class Evening:
                 self.store.once(f'preview:{draft["night"]}:{draft["fingerprint"]}')
             else:
                 await self.tell("Выпуск на сегодня пропущен." if draft else "Жду сегодняшний вечерний прогноз.")
+        elif command == "/update":
+            await self.check_followup()
         elif self.edit_target and message.get("reply_to_message", {}).get("message_id") == self.edit_target[1]:
             tag, _ = self.edit_target
             draft = self.store.usable_draft(tag)
-            if not draft or self.store.frozen(draft["night"]) or draft["night"] != moment().date().isoformat():
+            if not draft or self.store.frozen(draft["night"]) or not draft_is_open(draft["night"], moment()):
                 self.edit_target = None
                 await self.tell("Черновик устарел. Открой /summary.")
                 return

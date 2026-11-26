@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from evening import APIError, MSK, BotAPI, Evening, moment, publication_html
-from evening_rules import format_body, night_key, read_notice, render
+from evening_rules import format_body, is_followup, night_key, read_notice, render
 from evening_store import Store
 
 
@@ -30,6 +30,13 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(publication_html(body).count('href="https://t.me/RadarLO_SPB"'), 2)
         with self.assertRaises(ValueError):
             render("Вероятность 50%")
+
+    def test_supplement_titles_do_not_accept_generic_or_stale_posts(self):
+        night = date(2026, 11, 25)
+        self.assertTrue(is_followup("❗ Доп. прогноз\nВышло обновление.", night))
+        self.assertTrue(is_followup("Дополнение к ночному прогнозу на ночь с 25 на 26 ноября", night))
+        self.assertFalse(is_followup("Дополнение к прогнозу на ночь с 24 на 25 ноября", night))
+        self.assertFalse(is_followup("ПРОГНОЗ ОБСТАНОВКИ на ночь с 25 на 26 ноября", night))
 
 
 class WorkflowTest(unittest.IsolatedAsyncioTestCase):
@@ -130,6 +137,50 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.store.finish_delivery(self.night, -42, "rejected")
         self.assertTrue(other.begin_delivery(self.night, draft["version"], -42))
         self.assertFalse(self.store.begin_delivery(self.night, draft["version"], -42))
+
+    async def test_supplement_after_midnight_requires_parent_and_approval(self):
+        base_time = datetime(2026, 11, 25, 21, 17, tzinfo=MSK)
+        update_time = datetime(2026, 11, 26, 0, 17, tzinfo=MSK)
+        self.approve()
+        main = self.store.put_draft("2026-11-25", 1019, "first", {}, "21:17", "Основной обзор", 0)
+        followup = SimpleNamespace(date=update_time, id=1020, caption=None, photo=None,
+                                   text="Доп. прогноз\nНеоперативное обновление источника.")
+        other = SimpleNamespace(date=update_time + timedelta(minutes=1), id=1021, caption=None, photo=None,
+                                 text="Обычный пост.")
+        older = SimpleNamespace(date=base_time, id=1019)
+
+        async def history(_):
+            for message in (other, followup, older):
+                yield message
+
+        async def tap(data):
+            await self.app.update({"callback_query": {
+                "id": "ok", "from": {"id": 12}, "message": {"chat": {"id": 12}}, "data": data,
+            }})
+
+        self.app.reader = SimpleNamespace(get_chat_history=history, get_messages=AsyncMock(return_value=followup))
+        self.app.history_facts.return_value = {"Ленинградская область": "сообщалось о предупреждении"}
+        with patch("evening.moment", return_value=update_time + timedelta(minutes=2)):
+            await self.app.update({"message": {"from": {"id": 12}, "chat": {"id": 12}, "text": "/update"}})
+            key = "2026-11-25~1020"
+            extra = self.store.draft(key)
+            self.assertIn("сообщалось о предупреждении", extra["body"])
+            self.app.history_facts.assert_awaited_once_with(update_time, since=base_time)
+            self.assertEqual(self.app.pending_targets(key), [])
+            self.assertTrue(self.store.begin_delivery(main["night"], main["version"], -42))
+            self.store.finish_delivery(main["night"], -42, "sent", 700)
+            scan = self.telegram.send.await_args.args[2][-1][0]["callback_data"]
+            await tap(scan)
+            await tap(self.telegram.send.await_args.args[2][0][0]["callback_data"])
+            await tap(self.telegram.send.await_args.args[2][0][0]["callback_data"])
+            confirm = self.telegram.send.await_args.args[2][0][0]["callback_data"]
+            self.assertNotIn(-42, [call.args[0] for call in self.telegram.send.await_args_list])
+            await tap(confirm)
+            await tap(confirm)
+        posts = [call for call in self.telegram.send.await_args_list if call.args[0] == -42]
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0].args[1].startswith("⚪ Дополнение"))
+        self.assertEqual(posts[0].kwargs["reply_to"], 700)
 
     async def test_raw_telegram_updates_drive_full_admin_flow(self):
         at = datetime(2026, 11, 25, 21, 17, tzinfo=MSK)
