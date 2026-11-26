@@ -61,6 +61,42 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.store.membership(chat, "Друзья", "supergroup", True)
         self.assertTrue(self.store.approve(chat, self.config.test_mode))
 
+    async def test_combined_helper_routes_owner_commands_and_keeps_editor(self):
+        with patch.dict("os.environ", {"BOT_TOKEN": "fake-token", "CHANNEL_ID": "@fake-channel"}):
+            from main import route_combined_update
+
+        def message(text, user=12, chat=12, **extra):
+            return {"message": {"from": {"id": user}, "chat": {"id": chat}, "text": text, **extra}}
+
+        def callback(data, user=12, chat=12):
+            return {"callback_query": {"id": "query", "from": {"id": user},
+                                      "message": {"chat": {"id": chat}}, "data": data}}
+
+        forwarded = message("Пост для редактора")
+        private_start = message("/start")
+        selector = callback("circle_red")
+        summary = message("/summary")
+        edit_reply = message("Исправленный черновик", reply_to_message={"message_id": 500})
+        destination = {"my_chat_member": {"chat": {"id": -42, "type": "supergroup", "title": "Друзья"},
+                                          "new_chat_member": {"status": "member"}, "from": {"id": 12}}}
+        approval = callback("approve:-42")
+        outsiders = [message("/summary", user=99, chat=99), message("Групповое сообщение", chat=-42),
+                     callback("pub_123", user=99, chat=99), callback("send:123", user=99, chat=99)]
+        self.app.edit_target = ("2026-11-25:1", 500)
+
+        with patch("main.handle_message") as editor, patch("main.handle_callback") as legacy_button:
+            with patch.object(self.app, "update", wraps=self.app.update) as digest_update:
+                for item in (forwarded, private_start, selector, summary, edit_reply, destination, approval, *outsiders):
+                    await route_combined_update(item, 12, self.app, self.telegram)
+            self.assertEqual([call.args[0] for call in editor.call_args_list],
+                             [forwarded["message"], private_start["message"]])
+            self.assertTrue(all(call.kwargs["evening_menu"] for call in editor.call_args_list))
+            legacy_button.assert_called_once_with(selector["callback_query"])
+            self.assertEqual([call.args[0] for call in digest_update.await_args_list],
+                             [summary, edit_reply, destination, approval])
+        self.assertEqual([chat["id"] for chat in self.store.destinations(True)], [-42])
+        self.assertNotIn(-42, [call.args[0] for call in self.telegram.send.await_args_list])
+
     async def test_trigger_creates_only_owner_preview_and_reuses_draft_after_restart(self):
         self.app.source_post.return_value = None
         self.assertIsNone(await self.app.refresh(self.today, notify=True))

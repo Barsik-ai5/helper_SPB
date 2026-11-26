@@ -1,4 +1,4 @@
-"""BotHost entrypoint for the independently deployed evening Helper_SPB."""
+"""Evening digests for Helper_SPB."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html import escape
@@ -24,6 +25,13 @@ MSK = timezone(timedelta(hours=3))
 POLL_SECONDS = 60
 MIN_HOUR = 17
 FOLLOWUP_END_HOUR = 6
+EVENING_COMMANDS = {"/evening", "/summary", "/update", "/destinations"}
+EVENING_CALLBACKS = {"approve", "revoke", "send", "cancel", "scan", "redo", "edit", "skip", "dest", "select"}
+
+
+def message_command(message):
+    words = (message.get("text") or "").split(maxsplit=1)
+    return words[0].split("@", 1)[0] if words else ""
 
 
 def moment():
@@ -63,10 +71,12 @@ class Config:
     federal: str = "Dozor_Ru_RF"
 
     @classmethod
-    def load(cls):
+    def load(cls, token=None):
         invisibles = str.maketrans("", "", "\ufeff\u200b")
         env = {key.translate(invisibles).strip(): value.translate(invisibles).strip().strip("\"'").strip()
                for key, value in os.environ.items()}
+        if token is not None:
+            env["BOT_TOKEN"] = token
         required = ("ADMIN_ID", "BOT_TOKEN", "API_ID", "API_HASH", "SESSION_STRING", "GEMINI_API_KEY")
         missing = [key for key in required if not env.get(key)]
         if missing:
@@ -123,6 +133,23 @@ class BotAPI:
         if reply_to is not None:
             payload["reply_parameters"] = {"message_id": reply_to}
         return await self.call("sendMessage", **payload)
+
+
+async def poll_bot(telegram, process_update):
+    offset = None
+    while True:
+        try:
+            updates = await telegram.call("getUpdates", offset=offset, timeout=20,
+                                          allowed_updates=["message", "callback_query", "my_chat_member"])
+            for item in updates:
+                offset = item["update_id"] + 1
+                try:
+                    await process_update(item)
+                except Exception as error:
+                    LOG.warning("Обработка обновления: %s", type(error).__name__)
+        except APIError as error:
+            LOG.warning("Telegram polling: %s", error.code or "сеть")
+            await asyncio.sleep(5)
 
 
 def pick_style(config, facts, previous=None):
@@ -475,8 +502,8 @@ class Evening:
                 or message.get("chat", {}).get("id") != self.config.owner):
             return
         text = message.get("text", "").strip()
-        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text else ""
-        if command == "/start":
+        command = message_command(message)
+        if command in {"/start", "/evening"}:
             await self.tell("Вечерний помощник.\n/summary — основной выпуск\n/update — проверить дополнение\n/destinations — получатели")
         elif command == "/destinations":
             await self.list_destinations()
@@ -489,7 +516,7 @@ class Evening:
                 await self.tell("Выпуск на сегодня пропущен." if draft else "Жду сегодняшний вечерний прогноз.")
         elif command == "/update":
             await self.check_followup()
-        elif self.edit_target and message.get("reply_to_message", {}).get("message_id") == self.edit_target[1]:
+        elif self.is_edit_reply(message):
             tag, _ = self.edit_target
             draft = self.store.usable_draft(tag)
             if not draft or self.store.frozen(draft["night"]) or not draft_is_open(draft["night"], moment()):
@@ -503,6 +530,10 @@ class Evening:
                 return
             self.edit_target = None
             await self.preview(self.store.edit(draft["night"], text, draft["style"]))
+
+    def is_edit_reply(self, message):
+        reply = message.get("reply_to_message") or {}
+        return self.edit_target is not None and reply.get("message_id") == self.edit_target[1]
 
     async def update(self, update):
         async with self.lock:
@@ -518,22 +549,6 @@ class Evening:
                         await self.tell("Получатель появился в /destinations. Одобри его перед отправкой.")
             elif "message" in update:
                 await self.message(update["message"])
-
-    async def poll_bot(self):
-        offset = None
-        while True:
-            try:
-                updates = await self.telegram.call("getUpdates", offset=offset, timeout=20,
-                                                    allowed_updates=["message", "callback_query", "my_chat_member"])
-                for item in updates:
-                    offset = item["update_id"] + 1
-                    try:
-                        await self.update(item)
-                    except Exception as error:
-                        LOG.warning("Обработка обновления: %s", type(error).__name__)
-            except APIError as error:
-                LOG.warning("Telegram polling: %s", error.code or "сеть")
-                await asyncio.sleep(5)
 
     async def poll_source(self):
         while True:
@@ -552,18 +567,29 @@ class Evening:
             await asyncio.sleep(POLL_SECONDS)
 
 
-async def run(config):
+@asynccontextmanager
+async def open_evening(config, telegram):
     from pyrogram import Client
 
     store = Store(config.data / "state.sqlite3")
-    async with Client("evening-reader", api_id=config.api_id, api_hash=config.api_hash,
-                      session_string=config.session, in_memory=True, no_updates=True) as reader:
-        evening = Evening(config, store, BotAPI(config.token), reader)
-        for channel in (config.source, config.federal):
-            await reader.get_chat(channel)
-        identity = await evening.telegram.call("getMe")
+    try:
+        async with Client("evening-reader", api_id=config.api_id, api_hash=config.api_hash,
+                          session_string=config.session, in_memory=True, no_updates=True) as reader:
+            for channel in (config.source, config.federal):
+                await reader.get_chat(channel)
+            yield Evening(config, store, telegram, reader)
+    finally:
+        store.db.close()
+
+
+async def run(config):
+    telegram = BotAPI(config.token)
+    async with open_evening(config, telegram) as evening:
+        identity = await telegram.call("getMe")
         LOG.info("Вечерний Helper запущен: @%s · %s", identity["username"], "test" if config.test_mode else "production")
-        await asyncio.gather(evening.poll_bot(), evening.poll_source())
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(poll_bot(telegram, evening.update))
+            tasks.create_task(evening.poll_source())
 
 
 if __name__ == "__main__":

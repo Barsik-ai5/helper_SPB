@@ -1,9 +1,12 @@
+import asyncio
+import logging
 import os
 import re
 import time
 import requests
 from html import escape
 from dotenv import load_dotenv
+from evening import BotAPI, Config, EVENING_CALLBACKS, EVENING_COMMANDS, message_command, open_evening, poll_bot
 
 load_dotenv()
 
@@ -18,6 +21,7 @@ if not CHANNEL_ID:
 
 BOT_TOKEN = BOT_TOKEN.strip()
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+LOG = logging.getLogger("helper")
 
 # Фирменная подпись Дозора
 FOOTER_HTML = (
@@ -153,15 +157,18 @@ def send_circle_selector(chat_id: int, post_data: dict):
             PENDING_POSTS[f"{chat_id}_{prompt_msg_id}"] = post_data
             cleanup_memory()
 
-def handle_message(msg: dict):
+def handle_message(msg: dict, *, evening_menu=False):
     chat_id = msg["chat"]["id"]
     raw_text = msg.get("text") or msg.get("caption") or ""
     entities = msg.get("entities") or msg.get("caption_entities") or []
 
     if raw_text.strip() == "/start":
+        greeting = "✅ Бот-редактор Дозор.ру (СПб) V3 активен!\nОтправь или перешли пост."
+        if evening_menu:
+            greeting += "\n\nВечерние сводки — /evening"
         requests.post(
             f"{API_URL}/sendMessage",
-            json={"chat_id": chat_id, "text": "✅ Бот-редактор Дозор.ру (СПб) V3 активен!\nОтправь или перешли пост."},
+            json={"chat_id": chat_id, "text": greeting},
             timeout=10
         )
         return
@@ -274,10 +281,86 @@ def process_update(update: dict):
     elif "callback_query" in update:
         handle_callback(update["callback_query"])
 
+
+async def route_combined_update(update, owner, evening, telegram):
+    if "my_chat_member" in update:
+        if evening is not None:
+            await evening.update(update)
+        return
+
+    message = update.get("message")
+    callback = update.get("callback_query")
+    event = message or callback
+    if not event:
+        return
+    chat_message = message or (callback.get("message") or {})
+    if event.get("from", {}).get("id") != owner or chat_message.get("chat", {}).get("id") != owner:
+        if callback:
+            await telegram.call("answerCallbackQuery", callback_query_id=callback["id"], text="Нет доступа.")
+        return
+
+    if callback:
+        action = callback.get("data", "").partition(":")[0]
+        is_evening = action in EVENING_CALLBACKS
+    else:
+        is_evening = message_command(message) in EVENING_COMMANDS
+        if evening is not None and evening.is_edit_reply(message):
+            is_evening = True
+
+    if is_evening:
+        if evening is not None:
+            await evening.update(update)
+        else:
+            if callback:
+                await telegram.call("answerCallbackQuery", callback_query_id=callback["id"])
+            await telegram.send(owner, "Вечерние сводки временно недоступны. Попробуй чуть позже.")
+    elif callback:
+        await asyncio.to_thread(handle_callback, callback)
+    else:
+        await asyncio.to_thread(handle_message, message, evening_menu=True)
+
+
+async def run_combined(config):
+    telegram = BotAPI(config.token)
+    evening = None
+
+    async def run_reader():
+        nonlocal evening
+        while True:
+            try:
+                async with open_evening(config, telegram) as digest:
+                    evening = digest
+                    LOG.info("Вечерние сводки подключены к Helper_SPB · %s", "test" if config.test_mode else "production")
+                    try:
+                        await digest.poll_source()
+                    finally:
+                        evening = None
+            except Exception as error:
+                LOG.warning("Вечерние сводки: повтор подключения через минуту (%s)", type(error).__name__)
+                await asyncio.sleep(60)
+
+    async def dispatch(update):
+        await route_combined_update(update, config.owner, evening, telegram)
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(run_reader())
+        tasks.create_task(poll_bot(telegram, dispatch))
+
+
 def main():
     print("==================================================")
     print("✅ Дозор СПб Репостер V3 (с публикацией) запущен!")
     print("==================================================")
+
+    if os.getenv("EVENING_ENABLED", "").strip() == "1":
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        try:
+            config = Config.load(token=BOT_TOKEN)
+        except ValueError as error:
+            LOG.error("Вечерние сводки отключены. %s", error)
+        else:
+            asyncio.run(run_combined(config))
+            return
 
     offset = 0
     while True:
