@@ -1,0 +1,125 @@
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from evening import APIError, Evening, moment, publication_html
+from evening_rules import format_body, night_key, read_notice, render
+from evening_store import Store
+
+
+class RulesTest(unittest.TestCase):
+    def test_forecast_must_match_the_current_night(self):
+        heading = "❗️⚠️ ПРОГНОЗ ОБСТАНОВКИ на ночь с 25 на 26 ноября"
+        self.assertEqual(night_key(heading, date(2026, 11, 25)), "2026-11-25")
+        self.assertIsNone(night_key(heading, date(2026, 11, 26)))
+        self.assertIsNone(night_key("Репост: " + heading, date(2026, 11, 25)))
+        self.assertEqual(night_key("Прогноз обстановки на ночь с 31 декабря на 1 января",
+                                   date(2026, 12, 31)), "2026-12-31")
+
+    def test_fact_selection_and_output(self):
+        self.assertEqual(read_notice("Ленинградская область: отбой опасности по БПЛА"),
+                         ("Ленинградская область", "сообщалось об отбое"))
+        self.assertIsNone(read_notice("Ленинградская область: отбой не объявлен"))
+        self.assertIsNone(read_notice("Ленинградская область → Псковская область"))
+        self.assertIsNone(read_notice("В Ленинградской области сбито 275 БПЛА"))
+        body = format_body({"Ленинградская область": "сообщалось об отбое"}, "21:17", 0)
+        self.assertTrue(render(body).startswith("⚪ "))
+        self.assertEqual(publication_html(body).count('href="https://t.me/RadarLO_SPB"'), 2)
+        with self.assertRaises(ValueError):
+            render("Вероятность 50%")
+
+
+class WorkflowTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        local = tempfile.TemporaryDirectory()
+        self.addCleanup(local.cleanup)
+        self.path = Path(local.name) / "state.sqlite3"
+        self.store = Store(self.path)
+        self.addCleanup(self.store.db.close)
+        self.config = SimpleNamespace(owner=12, test_mode=True, source="preview_source", federal="daily")
+        self.telegram = AsyncMock()
+        self.telegram.send.return_value = {"message_id": 456}
+        self.app = Evening(self.config, self.store, self.telegram, reader=None)
+        self.today = moment().date()
+        self.night = self.today.isoformat()
+        self.app.source_post = AsyncMock(return_value=(11, moment(), "source-a"))
+        self.app.history_facts = AsyncMock(return_value={})
+        self.addCleanup(patch.stopall)
+        patch("evening.pick_style", return_value=0).start()
+
+    def approve(self, chat=-42):
+        self.store.membership(chat, "Друзья", "supergroup", True)
+        self.assertTrue(self.store.approve(chat, self.config.test_mode))
+
+    async def test_trigger_creates_only_owner_preview_and_reuses_draft_after_restart(self):
+        self.app.source_post.return_value = None
+        self.assertIsNone(await self.app.refresh(self.today, notify=True))
+        self.telegram.send.assert_not_awaited()
+        self.app.source_post.return_value = (11, moment(), "source-a")
+        first = await self.app.refresh(self.today, notify=True)
+        self.assertEqual(self.telegram.send.await_args.args[0], self.config.owner)
+        restarted = Store(self.path)
+        self.addCleanup(restarted.db.close)
+        self.app.store = restarted
+        again = await self.app.refresh(self.today, notify=True)
+        self.assertEqual(first["version"], again["version"])
+        self.telegram.send.assert_awaited_once()
+
+    async def test_approval_is_required_and_repeated_confirm_cannot_duplicate(self):
+        self.approve()
+        draft = await self.app.refresh(self.today)
+        await self.app.select(draft, "-42")
+        self.assertEqual(self.telegram.send.await_args.args[0], self.config.owner)
+        nonce = self.telegram.send.await_args.args[2][0][0]["callback_data"].split(":")[1]
+        await self.app.callback({"id": "x", "from": {"id": 900}, "message": {"chat": {"id": 12}},
+                                 "data": f"send:{nonce}"})
+        await self.app.deliver(nonce)
+        await self.app.deliver(nonce)
+        posts = [call for call in self.telegram.send.await_args_list if call.args[0] == -42]
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0].args[1].startswith("⚪ "))
+
+    async def test_edit_of_source_invalidates_pending_confirmation(self):
+        self.approve()
+        draft = await self.app.refresh(self.today)
+        await self.app.select(draft, "-42")
+        nonce = self.telegram.send.await_args.args[2][0][0]["callback_data"].split(":")[1]
+        self.app.source_post.return_value = (11, moment(), "source-b")
+        await self.app.deliver(nonce)
+        self.assertNotIn(-42, [call.args[0] for call in self.telegram.send.await_args_list])
+        self.assertEqual(self.store.draft(self.night)["version"], 2)
+
+    async def test_test_mode_rejects_channels_and_second_group(self):
+        self.approve()
+        self.store.membership(-43, "Канал", "channel", True)
+        self.store.membership(-44, "Другая группа", "group", True)
+        self.assertFalse(self.store.approve(-43, True))
+        self.assertFalse(self.store.approve(-44, True))
+        self.assertEqual([row["id"] for row in self.app.pending_targets(self.night)], [-42])
+
+    async def test_failed_batch_retries_only_explicit_rejection(self):
+        self.config.test_mode = False
+        for chat_id in (-41, -42, -43):
+            self.approve(chat_id)
+
+        async def fake_send(chat_id, text, rows=None, markup_html=False):
+            if chat_id == -42:
+                raise APIError("sendMessage", 429)
+            if chat_id == -43:
+                raise APIError("sendMessage")
+            return {"message_id": 456}
+
+        self.telegram.send.side_effect = fake_send
+        draft = await self.app.refresh(self.today)
+        await self.app.select(draft, "all")
+        nonce = self.telegram.send.await_args.args[2][0][0]["callback_data"].split(":")[1]
+        await self.app.deliver(nonce)
+        self.assertEqual([row["id"] for row in self.app.pending_targets(self.night)], [-42])
+        self.assertTrue(self.store.frozen(self.night))
+
+
+if __name__ == "__main__":
+    unittest.main()

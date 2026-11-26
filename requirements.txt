@@ -1,2 +1,4 @@
 requests
 python-dotenv
+Pyrogram==2.0.106
+TgCrypto==1.2.5

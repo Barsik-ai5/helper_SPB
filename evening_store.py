@@ -1,0 +1,137 @@
+"""Durable drafts, approved destinations, and delivery receipts."""
+
+import json
+import secrets
+import sqlite3
+from pathlib import Path
+
+
+class Store:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS drafts (
+                night TEXT PRIMARY KEY, post_id INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                facts TEXT NOT NULL, stamp TEXT NOT NULL, body TEXT NOT NULL,
+                style INTEGER NOT NULL, version INTEGER NOT NULL, state TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS destinations (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL,
+                available INTEGER NOT NULL, approved INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS deliveries (
+                night TEXT NOT NULL, destination INTEGER NOT NULL, state TEXT NOT NULL,
+                message_id INTEGER, PRIMARY KEY (night, destination)
+            );
+            CREATE TABLE IF NOT EXISTS confirmations (
+                nonce TEXT PRIMARY KEY, night TEXT NOT NULL, version INTEGER NOT NULL,
+                destinations TEXT NOT NULL, expires INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS actions (key TEXT PRIMARY KEY);
+        """)
+
+    def draft(self, night):
+        return self.db.execute("SELECT * FROM drafts WHERE night = ?", (night,)).fetchone()
+
+    def frozen(self, night):
+        return self.db.execute(
+            "SELECT 1 FROM deliveries WHERE night = ? AND state IN ('sending','sent','unknown')",
+            (night,),
+        ).fetchone() is not None
+
+    def put_draft(self, night, post_id, fingerprint, facts, stamp, body, style):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO drafts VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'ready')
+                ON CONFLICT(night) DO UPDATE SET post_id=excluded.post_id,
+                fingerprint=excluded.fingerprint, facts=excluded.facts, stamp=excluded.stamp,
+                body=excluded.body, style=excluded.style, version=drafts.version+1, state='ready'
+            """, (night, post_id, fingerprint, json.dumps(facts, ensure_ascii=False), stamp, body, style))
+        return self.draft(night)
+
+    def edit(self, night, body, style, state="ready"):
+        with self.db:
+            self.db.execute(
+                "UPDATE drafts SET body=?, style=?, state=?, version=version+1 WHERE night=?",
+                (body, style, state, night),
+            )
+        return self.draft(night)
+
+    def usable_draft(self, night_version):
+        night, version = night_version.split(":", 1)
+        draft = self.draft(night)
+        if draft and str(draft["version"]) == version and draft["state"] == "ready":
+            return draft
+        return None
+
+    def membership(self, chat_id, title, kind, available):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO destinations (id,title,kind,available) VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET title=excluded.title, kind=excluded.kind,
+                available=excluded.available, approved=CASE WHEN excluded.available THEN destinations.approved ELSE 0 END
+            """, (chat_id, title, kind, available))
+
+    def destinations(self, approved_only=False):
+        sql = "SELECT * FROM destinations WHERE available=1"
+        if approved_only:
+            sql += " AND approved=1"
+        return self.db.execute(sql + " ORDER BY title,id").fetchall()
+
+    def approve(self, chat_id, test_mode):
+        with self.db:
+            target = self.db.execute("SELECT * FROM destinations WHERE id=? AND available=1", (chat_id,)).fetchone()
+            if not target or (test_mode and target["kind"] == "channel"):
+                return False
+            if test_mode and any(item["id"] != chat_id for item in self.destinations(True)):
+                return False
+            self.db.execute("UPDATE destinations SET approved=1 WHERE id=?", (chat_id,))
+        return True
+
+    def revoke(self, chat_id):
+        with self.db:
+            self.db.execute("UPDATE destinations SET approved=0 WHERE id=?", (chat_id,))
+
+    def can_send(self, night, chat):
+        delivery = self.db.execute(
+            "SELECT state FROM deliveries WHERE night=? AND destination=?",
+            (night, chat),
+        ).fetchone()
+        return delivery is None or delivery["state"] == "rejected"
+
+    def confirm(self, draft, destinations, now):
+        nonce = secrets.token_urlsafe(9)
+        with self.db:
+            self.db.execute("DELETE FROM confirmations WHERE expires<=?", (now,))
+            self.db.execute(
+                "INSERT INTO confirmations VALUES (?, ?, ?, ?, ?)",
+                (nonce, draft["night"], draft["version"], json.dumps(destinations), now + 900),
+            )
+        return nonce
+
+    def consume_confirmation(self, nonce, now):
+        with self.db:
+            row = self.db.execute(
+                "SELECT * FROM confirmations WHERE nonce=? AND expires>?", (nonce, now)
+            ).fetchone()
+            if row:
+                self.db.execute("DELETE FROM confirmations WHERE nonce=?", (nonce,))
+        return row
+
+    def delivery(self, night, chat, state, message_id=None):
+        with self.db:
+            self.db.execute("""
+                INSERT INTO deliveries VALUES (?, ?, ?, ?)
+                ON CONFLICT(night,destination) DO UPDATE
+                SET state=excluded.state, message_id=excluded.message_id
+            """, (night, chat, state, message_id))
+
+    def once(self, key):
+        with self.db:
+            return self.db.execute("INSERT OR IGNORE INTO actions VALUES (?)", (key,)).rowcount == 1
+
+    def has_action(self, key):
+        return self.db.execute("SELECT 1 FROM actions WHERE key=?", (key,)).fetchone() is not None
