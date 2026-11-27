@@ -17,12 +17,14 @@ from pathlib import Path
 
 import requests
 
-from evening_rules import LINK, format_body, is_followup, night_key, read_notice, render
+from evening_gemini import DEFAULT_GEMINI_MODEL, MAX_IMAGE_BYTES, DigestError, ImageAttachment, generate_digest
+from evening_rules import LINK, is_followup, night_key, render
 from evening_store import Store
 
 LOG = logging.getLogger("evening")
 MSK = timezone(timedelta(hours=3))
 POLL_SECONDS = 60
+GENERATION_RETRY_SECONDS = 300
 MIN_HOUR = 17
 FOLLOWUP_END_HOUR = 6
 EVENING_COMMANDS = {"/evening": "menu", "/summary": "summary", "/update": "scan", "/destinations": "destinations"}
@@ -52,10 +54,21 @@ def draft_is_open(key, now):
     return current is not None and day == current.isoformat()
 
 
-def source_details(post, published, caption):
-    photo_id = post.photo.file_unique_id if post.photo else ""
-    fingerprint = hashlib.sha256(f"{caption}\n{photo_id}".encode()).hexdigest()
-    return post.id, published, fingerprint
+@dataclass(frozen=True)
+class SourceEdition:
+    id: int
+    published: datetime
+    text: str
+    images: tuple
+    fingerprint: str
+    captions: tuple[str, ...] = ()
+
+
+def image_media(message):
+    if message.photo:
+        return message.photo
+    document = getattr(message, "document", None)
+    return document if document and (document.mime_type or "").startswith("image/") else None
 
 
 @dataclass(frozen=True)
@@ -70,7 +83,6 @@ class Config:
     test_mode: bool
     data: Path
     source: str = "den_v_kadre"
-    federal: str = "Dozor_Ru_RF"
 
     @classmethod
     def load(cls, token=None):
@@ -89,7 +101,7 @@ class Config:
                 raise ValueError
         except ValueError:
             raise ValueError("ADMIN_ID и API_ID должны быть положительными числами") from None
-        model = env.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        model = env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         if not re.fullmatch(r"gemini-[a-z0-9.-]+", model):
             raise ValueError("GEMINI_MODEL должен быть идентификатором модели Gemini")
         mode = env.get("EVENING_MODE", "test")
@@ -154,30 +166,6 @@ async def poll_bot(telegram, process_update):
             await asyncio.sleep(5)
 
 
-def pick_style(config, facts, previous=None):
-    """Gemini selects a wording variant. Facts and publishable text remain bounded."""
-    fallback = 0 if previous is None else (previous + 1) % 3
-    allowed = [style for style in range(3) if style != previous]
-    instructions = (
-        "Выбери вариант вступления для спокойной вечерней сводки по готовым редакционным фактам. "
-        "0 — прямой, 1 — разговорный, 2 — обзорный. Верни только одну цифру из "
-        + ", ".join(map(str, allowed)) + ". Факты: " + json.dumps(facts, ensure_ascii=False)
-    )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.model}:generateContent"
-    try:
-        response = requests.post(url, headers={"x-goog-api-key": config.gemini_key},
-                                 json={"contents": [{"parts": [{"text": instructions}]}],
-                                       "generationConfig": {"temperature": 0.3, "maxOutputTokens": 128}},
-                                 timeout=(5, 20), allow_redirects=False)
-        response.raise_for_status()
-        parts = response.json()["candidates"][0]["content"]["parts"]
-        raw = "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
-        return int(raw) if raw in {str(style) for style in allowed} else fallback
-    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as error:
-        LOG.warning("Gemini: использован шаблон (%s)", type(error).__name__)
-        return fallback
-
-
 def button(label, action):
     return {"text": label, "callback_data": action}
 
@@ -208,99 +196,153 @@ class Evening:
         self.reader = reader
         self.edit_target = None
         self.lock = asyncio.Lock()
+        self.retry_after = {}
 
     async def tell(self, text, rows=None):
         return await self.telegram.send(self.config.owner, text, rows)
 
-    async def history_facts(self, source_date, since=None):
-        start = since or source_date.replace(hour=0, minute=0, second=0, microsecond=0)
-        facts = {}
-        async for item in self.reader.get_chat_history(self.config.federal, offset_date=source_date):
-            if not item.date:
-                continue
-            time_posted = datetime.fromtimestamp(item.date.timestamp(), MSK)
-            if time_posted < start:
-                break
-            if time_posted > source_date:
-                continue
-            notice = read_notice(str(item.text or item.caption or ""))
-            if notice:
-                region, state = notice
-                facts.setdefault(region, state)
-        return facts
+    async def describe_post(self, post, published):
+        if getattr(post, "media_group_id", None):
+            messages = await self.reader.get_media_group(self.config.source, post.id)
+            messages = sorted(messages, key=lambda item: item.id)
+        else:
+            messages = [post]
+        captions = tuple(str(item.caption or item.text) for item in messages if item.caption or item.text)
+        text = "\n\n".join(captions)
+        images = tuple(item for item in messages if image_media(item))
+        media_ids = [image_media(item).file_unique_id for item in images]
+        fingerprint_input = json.dumps(["civil-v1", text, media_ids], ensure_ascii=False)
+        fingerprint = hashlib.sha256(fingerprint_input.encode()).hexdigest()
+        return SourceEdition(messages[0].id, published, text, images, fingerprint, captions)
 
     async def source_post(self, day):
-        async for post in self.reader.get_chat_history(self.config.source, limit=60):
+        async for post in self.reader.get_chat_history(self.config.source):
             if not post.date:
                 continue
             local = datetime.fromtimestamp(post.date.timestamp(), MSK)
             if local.date() < day:
                 break
             caption = str(post.caption or post.text or "")
-            if local.date() == day and post.photo and night_key(caption, day):
-                return source_details(post, local, caption)
+            if local.date() == day and night_key(caption, day):
+                return await self.describe_post(post, local)
         return None
 
-    async def followup_post(self, base, requested=None):
+    async def followup_posts(self, base, requested=None):
         evening = date.fromisoformat(base["night"])
         start = datetime.fromisoformat(f'{evening}T{base["stamp"]}').replace(tzinfo=MSK)
         end = (start + timedelta(days=1)).replace(hour=FOLLOWUP_END_HOUR, minute=0)
-
-        def matches(post):
-            if not post or not post.date or post.id <= base["post_id"]:
-                return None
-            published = datetime.fromtimestamp(post.date.timestamp(), MSK)
-            caption = str(post.caption or post.text or "")
-            if start <= published < end and is_followup(caption, evening):
-                return source_details(post, published, caption)
-            return None
-
         if requested is not None:
-            return matches(await self.reader.get_messages(self.config.source, requested))
+            post = await self.reader.get_messages(self.config.source, requested)
+            if not post or not post.date or post.id <= base["post_id"]:
+                return []
+            published = datetime.fromtimestamp(post.date.timestamp(), MSK)
+            original = await self.describe_post(post, published)
+            if (original.id == requested and start <= published < end
+                    and any(is_followup(caption, evening) for caption in original.captions)):
+                return [original]
+            return []
+        found = {}
         async for post in self.reader.get_chat_history(self.config.source):
             if post.id <= base["post_id"]:
                 break
-            result = matches(post)
-            if result:
-                return result
-        return None
+            if not post.date:
+                continue
+            published = datetime.fromtimestamp(post.date.timestamp(), MSK)
+            if published < start:
+                break
+            if published >= end or not is_followup(str(post.caption or post.text or ""), evening):
+                continue
+            original = await self.describe_post(post, published)
+            if original.id > base["post_id"]:
+                found[original.id] = original
+        return [found[key] for key in sorted(found)]
+
+    async def build_body(self, original, day, previous=(), revision=""):
+        images = []
+        total = 0
+        for message in original.images:
+            media = image_media(message)
+            if total + (getattr(media, "file_size", None) or 0) > MAX_IMAGE_BYTES:
+                raise DigestError("Исходные изображения превышают лимит размера для сводки.")
+            try:
+                stream = await self.reader.download_media(message, in_memory=True)
+                if stream is None:
+                    raise DigestError("Telegram не вернул исходное изображение.")
+                with stream:
+                    stream.seek(0)
+                    data = stream.read()
+            except DigestError:
+                raise
+            except Exception:
+                raise DigestError("Исходное изображение не удалось скачать из Telegram.") from None
+            total += len(data)
+            if total > MAX_IMAGE_BYTES:
+                raise DigestError("Исходные изображения превышают лимит размера для сводки.")
+            images.append(ImageAttachment.from_bytes(data))
+        return await asyncio.to_thread(generate_digest, self.config, original.text, images, day, previous, revision)
+
+    async def report_generation_error(self, original, error, notify):
+        fingerprint = original.fingerprint
+        now = time.monotonic()
+        self.retry_after = {key: deadline for key, deadline in self.retry_after.items() if deadline > now}
+        self.retry_after[fingerprint] = now + GENERATION_RETRY_SECONDS
+        if not notify or self.store.once(f"generation-error:{fingerprint}"):
+            await self.tell(f"Черновик не сформирован. {error}\nОригинал для сверки — https://t.me/{self.config.source}/{original.id}")
 
     async def refresh_followup(self, base, post):
-        post_id, published, fingerprint = post
-        key = f'{base["night"]}~{post_id}'
+        key = f'{base["night"]}~{post.id}'
         current = self.store.draft(key)
-        if current and (current["fingerprint"] == fingerprint or current["state"] == "skipped" or self.store.frozen(key)):
+        if current and (current["fingerprint"] == post.fingerprint or current["state"] == "skipped" or self.store.frozen(key)):
             return current
-        start = datetime.fromisoformat(f'{base["night"]}T{base["stamp"]}').replace(tzinfo=MSK)
-        facts = await self.history_facts(published, since=start)
-        stamp = published.strftime("%H:%M")
-        style = await asyncio.to_thread(pick_style, self.config, facts)
-        body = format_body(facts, stamp, style, followup=True)
-        return self.store.put_draft(key, post_id, fingerprint, facts, stamp, body, style)
+        previous = (base["body"], *self.store.prior_followups(base["night"], post.id))
+        body = await self.build_body(post, date.fromisoformat(base["night"]), previous)
+        return self.store.put_draft(key, post.id, post.fingerprint, post.published.strftime("%H:%M"), body or "",
+                                    state="ready" if body else "no_change")
 
-    async def check_followup(self):
+    async def check_followup(self, notify=False):
         night = active_followup_date(moment())
         base = self.store.draft(night.isoformat()) if night else None
-        if not base:
-            await self.tell("Дополнение можно проверить после появления основного вечернего черновика.",
-                            [[button("Основной выпуск", "summary"), button("Меню", "menu")]])
+        if not base or base["state"] != "ready":
+            if not notify:
+                await self.tell("Дополнение можно проверить после появления основного вечернего черновика.",
+                                [[button("Основной выпуск", "summary"), button("Меню", "menu")]])
             return
         try:
-            post = await self.followup_post(base)
-            draft = await self.refresh_followup(base, post) if post else None
+            posts = await self.followup_posts(base)
         except Exception as error:
             LOG.warning("Проверка дополнения: %s", type(error).__name__)
-            await self.tell("Источник сейчас недоступен. Попробуй проверить дополнение позже.")
+            if not notify:
+                await self.tell("Источник сейчас недоступен. Попробуй проверить дополнение позже.")
             return
-        if not draft:
+        response_sent = False
+        for post in posts:
+            if notify and self.retry_after.get(post.fingerprint, 0) > time.monotonic():
+                continue
+            try:
+                draft = await self.refresh_followup(base, post)
+            except DigestError as error:
+                await self.report_generation_error(post, error, notify)
+                response_sent = True
+                continue
+            if draft["state"] == "skipped" or (self.store.frozen(draft["night"]) and not self.pending_targets(draft["night"])):
+                continue
+            if draft["fingerprint"] != post.fingerprint:
+                continue
+            notice = f'followup-preview:{draft["night"]}:{post.fingerprint}'
+            if notify and self.store.has_action(notice):
+                continue
+            if draft["state"] == "no_change":
+                if self.store.has_action(notice):
+                    continue
+                await self.tell(f"В дополнении нет новых гражданских сведений для выпуска.\n"
+                                f"Оригинал для сверки — https://t.me/{self.config.source}/{post.id}")
+            else:
+                await self.preview(draft)
+            self.store.once(notice)
+            response_sent = True
+        if not notify and not response_sent:
             await self.tell("Нового дополнения к этому выпуску пока нет.",
                             [[button("Проверить ещё раз", "scan"), button("Меню", "menu")]])
-        elif draft["state"] == "skipped":
-            await self.tell("Это дополнение уже пропущено.")
-        elif self.store.frozen(draft["night"]) and draft["fingerprint"] != post[2]:
-            await self.tell("Источник изменил уже отправленное дополнение. Повторной отправки нет.")
-        else:
-            await self.preview(draft)
 
     async def refresh(self, day, notify=False):
         key = day.isoformat()
@@ -310,21 +352,28 @@ class Evening:
         post = await self.source_post(day)
         if post is None:
             if current and current["state"] == "ready":
-                self.store.edit(key, current["body"], current["style"], "stale")
+                self.store.edit(key, current["body"], "stale")
                 if notify:
                     await self.tell("Исходный пост больше не найден. Черновик снят с отправки.")
             return None
-        post_id, local, fingerprint = post
+        fingerprint = post.fingerprint
         preview_key = f"preview:{key}:{fingerprint}"
         if current and current["fingerprint"] == fingerprint and current["state"] == "ready":
             if notify and not self.store.has_action(preview_key):
                 await self.preview(current)
                 self.store.once(preview_key)
             return current
-        facts = await self.history_facts(local)
-        stamp = local.strftime("%H:%M")
-        style = await asyncio.to_thread(pick_style, self.config, facts)
-        draft = self.store.put_draft(key, post_id, fingerprint, facts, stamp, format_body(facts, stamp, style), style)
+        if notify and self.retry_after.get(fingerprint, 0) > time.monotonic():
+            return None
+        try:
+            body = await self.build_body(post, day)
+        except DigestError as error:
+            if current and current["state"] == "ready":
+                self.store.edit(key, current["body"], "stale")
+            if notify:
+                await self.report_generation_error(post, error, notify)
+            raise
+        draft = self.store.put_draft(key, post.id, fingerprint, post.published.strftime("%H:%M"), body)
         if notify:
             await self.preview(draft)
             self.store.once(preview_key)
@@ -362,7 +411,11 @@ class Evening:
         ])
 
     async def show_summary(self):
-        draft = await self.refresh(moment().date())
+        try:
+            draft = await self.refresh(moment().date())
+        except DigestError as error:
+            await self.tell(f"Черновик не сформирован. {error}", [[button("Меню", "menu")]])
+            return
         if draft and draft["state"] == "ready":
             await self.preview(draft)
             self.store.once(f'preview:{draft["night"]}:{draft["fingerprint"]}')
@@ -426,21 +479,25 @@ class Evening:
         try:
             current = self.store.draft(key)
             if supplement:
-                original = await self.followup_post(parent, requested=int(supplement)) if parent else None
-                if not original:
+                originals = await self.followup_posts(parent, requested=int(supplement)) if parent else []
+                if not originals:
                     await self.tell("Оригинал дополнения больше не найден. Отправка отменена.")
                     return
-                if current and self.store.frozen(key) and original[2] != current["fingerprint"]:
+                original = originals[0]
+                if current and self.store.frozen(key) and original.fingerprint != current["fingerprint"]:
                     await self.tell("Источник изменил уже отправленное дополнение. Повторной отправки нет.")
                     return
                 current = await self.refresh_followup(parent, original)
             elif current and self.store.frozen(key):
                 original = await self.source_post(date.fromisoformat(day))
-                if not original or original[2] != current["fingerprint"]:
+                if not original or original.fingerprint != current["fingerprint"]:
                     await self.tell("Оригинал изменился после первой отправки. Дополнительная отправка отменена.")
                     return
             else:
                 current = await self.refresh(date.fromisoformat(day))
+        except DigestError as error:
+            await self.tell(f"Отправка отменена. {error}")
+            return
         except Exception as error:
             LOG.warning("Проверка перед отправкой: %s", type(error).__name__)
             await self.tell("Не удалось сверить оригинал прогноза. Отправка отменена, открой /summary и попробуй снова.")
@@ -473,6 +530,35 @@ class Evening:
                 self.store.finish_delivery(plan["night"], dest, "sent", result["message_id"])
                 outcomes.append(f"{names[dest]} — опубликовано.")
         await self.tell("\n".join(outcomes), [[button("Проверить дополнение", "scan")]])
+
+    async def rewrite(self, draft):
+        day, _, supplement = draft["night"].partition("~")
+        night = date.fromisoformat(day)
+        previous = ()
+        try:
+            if supplement:
+                parent = self.store.draft(day)
+                posts = await self.followup_posts(parent, requested=draft["post_id"]) if parent else []
+                original = posts[0] if posts else None
+                if parent:
+                    previous = (parent["body"], *self.store.prior_followups(day, draft["post_id"]))
+            else:
+                original = await self.source_post(night)
+            if not original or original.fingerprint != draft["fingerprint"]:
+                await self.tell("Оригинал изменился. Открой актуальный выпуск и попробуй ещё раз.")
+                return
+            body = await self.build_body(original, night, previous, revision=draft["body"])
+            if not body or body == draft["body"]:
+                await self.tell("Текущий текст остался прежним. Его можно поправить кнопкой «Редактировать».")
+                return
+        except DigestError as error:
+            await self.tell(f"Перефразирование не выполнено. {error}")
+            return
+        except Exception as error:
+            LOG.warning("Перефразирование: %s", type(error).__name__)
+            await self.tell("Оригинал сейчас недоступен. Попробуй ещё раз позже.")
+            return
+        await self.preview(self.store.edit(draft["night"], body))
 
     async def callback(self, callback):
         message = callback.get("message") or {}
@@ -516,16 +602,13 @@ class Evening:
         elif self.store.frozen(night):
             await self.tell("Доставка уже началась. Можно отправить эту же версию другим получателям.")
         elif action == "skip":
-            self.store.edit(night, draft["body"], draft["style"], "skipped")
+            self.store.edit(night, draft["body"], "skipped")
             await self.tell("Выпуск на эту ночь пропущен.")
         elif action == "edit":
             prompt = await self.tell("Ответь на это сообщение исправленным текстом сводки.")
             self.edit_target = (tag, prompt["message_id"])
         else:
-            facts = json.loads(draft["facts"])
-            style = await asyncio.to_thread(pick_style, self.config, facts, draft["style"])
-            body = format_body(facts, draft["stamp"], style, followup="~" in night)
-            await self.preview(self.store.edit(night, body, style))
+            await self.rewrite(draft)
 
     async def message(self, message):
         if (message.get("from", {}).get("id") != self.config.owner
@@ -549,7 +632,7 @@ class Evening:
                 await self.tell(str(error))
                 return
             self.edit_target = None
-            await self.preview(self.store.edit(draft["night"], text, draft["style"]))
+            await self.preview(self.store.edit(draft["night"], text))
 
     def is_edit_reply(self, message):
         reply = message.get("reply_to_message") or {}
@@ -577,6 +660,8 @@ class Evening:
                 async with self.lock:
                     if now.hour >= MIN_HOUR:
                         await self.refresh(now.date(), notify=True)
+                    if active_followup_date(now):
+                        await self.check_followup(notify=True)
                     if now.hour == 0:
                         previous = now.date() - timedelta(days=1)
                         if not self.store.draft(previous.isoformat()):
@@ -595,8 +680,7 @@ async def open_evening(config, telegram):
     try:
         async with Client("evening-reader", api_id=config.api_id, api_hash=config.api_hash,
                           session_string=config.session, in_memory=True, no_updates=True) as reader:
-            for channel in (config.source, config.federal):
-                await reader.get_chat(channel)
+            await reader.get_chat(config.source)
             yield Evening(config, store, telegram, reader)
     finally:
         store.db.close()

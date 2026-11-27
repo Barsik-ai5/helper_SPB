@@ -5,61 +5,43 @@ from datetime import date, timedelta
 
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 HEADING = re.compile(
-    r"^[^\w]*прогноз\s+обстановки\s+на\s+ночь\s+с\s+(\d{1,2})"
+    r"^[^\w]*(?:вечерний\s+)?прогноз(?:\s+обстановки)?\s+на\s+ночь\s+с\s+(\d{1,2})"
     r"(?:\s+([а-я]+))?\s+на\s+(\d{1,2})\s+([а-я]+)\b",
     re.IGNORECASE,
 )
 FOLLOWUP_HEADING = re.compile(
     r"^[^\w]*(?:доп(?:олнительный|\.)?\s*прогноз|"
-    r"дополнение\s+к\s+(?:вечернему\s+|ночному\s+)?прогнозу|"
+    r"дополнение\s+к\s+(?:(?:вечернему|ночному|основному)\s+)?прогнозу|"
     r"(?:обновление|уточнение)\s+(?:вечернего\s+|ночного\s+)?прогноза)\b",
     re.IGNORECASE,
 )
-REGIONS = {
-    "Санкт-Петербург": r"санкт[-‑ ]петербург\w*|\bспб\b",
-    "Ленинградская область": r"ленинградск\w*\s+обл\w*|ленобласт\w*",
-    "Псковская область": r"псковск\w*\s+обл\w*",
-    "Новгородская область": r"(?<!нижне)новгородск\w*\s+обл\w*",
-    "Тверская область": r"тверск\w*\s+обл\w*",
-    "Смоленская область": r"смоленск\w*\s+обл\w*",
-}
-REGION_PATTERNS = {name: re.compile(pattern, re.I) for name, pattern in REGIONS.items()}
-WARNING = re.compile(
-    r"\b(?:объявлен\w*|введ[её]н\w*|режим)\b.{0,65}\b(?:опасност\w*|угроз\w*)|"
-    r"\bопасность\s+(?:атаки\s+|по\s+)?бпла\b",
-    re.I,
+LOCAL_REGIONS = (
+    ("petersburg", "Санкт-Петербург", "Санкт-Петербурга",
+     re.compile(r"\b(?:(?:санкт[-‑ ])?петербург\w*|спб)\b", re.I)),
+    ("leningrad", "Ленинградская область", "Ленинградской области",
+     re.compile(r"\b(?:ленинградск\w*\s+област\w*|ленобласт\w*)\b", re.I)),
 )
-CLEAR = re.compile(r"\bотбой\b|\bопасность\b.{0,40}\b(?:отменен\w*|снят\w*)", re.I)
-NEGATIVE = re.compile(
-    r"\b(?:не\s+(?:объявл\w*|отменен\w*|снят\w*|подтвержден\w*)|"
-    r"без\s+отбоя|отбой\s+не\b|отбой\s+ожидается)\b", re.I,
-)
-# Only historical, region-level civilian notices are carried into the facts.
 OPERATIONAL = re.compile(
     r"\b(?:курс\w*|маршрут\w*|вектор\w*|направлени\w*|координат\w*|"
     r"прол[её]т\w*|вылет\w*|перехва\w*|позици\w*|расч[её]т\w*|"
-    r"пво|пораж\w*|сбит\w*|сбил\w*|прорыв\w*|зафиксир\w*|летит|летят)\b|[→➜➡]",
+    r"пво|пораж\w*|сбит\w*|сбил\w*|прорыв\w*|зафиксир\w*|"
+    r"летит|летят|траектори\w*|вероятност\w*|шанс\w*)\b|[→➜➡]",
     re.I,
+)
+REASSURANCE = re.compile(
+    r"\b(?:угроз\w*\s+(?:нет|отсутств\w*|не\s+ожида\w*)|нет\s+угроз\w*|"
+    r"без\s+угроз\w*|в\s+безопасности|ничего\s+не\s+угрожает|можно\s+спокойно\s+спать)\b", re.I,
+)
+ATTACK_PREDICTION = re.compile(
+    r"\b(?:(?:ожида\w*|предполага\w*|прогнозиру\w*|возмож\w*)[^.\n]{0,40}"
+    r"(?:атак\w*|нал[её]т\w*|удар\w*|бпла|дрон\w*)|"
+    r"цел[ья]ми|целью|(?:мест\w*|район\w*)\s+(?:пуск\w*|удар\w*)|"
+    r"\d\s+(?:бпла|дрон\w*)|перемещени\w*\s+(?:бпла|дрон\w*))\b", re.I,
 )
 LINK = "https://t.me/RadarLO_SPB"
 FOOTER = (
-    "Прогноз источника носит ориентировочный характер. Обстановка может измениться в любой момент.\n\n"
+    "Прогноз предварительный.\n\n"
     "📡 Дозор.ру | Питер и Ленинградская область — Подписаться"
-)
-INTRO = (
-    "Вечерняя сводка по Санкт-Петербургу и Ленинградской области.",
-    "Коротко о сообщениях за день по Петербургу, Ленобласти и соседним регионам.",
-    "К этому вечеру собрали сообщения об оповещениях в Петербурге, Ленобласти и у соседей.",
-)
-SOURCE_NOTE = (
-    "Источник опубликовал прогноз на предстоящую ночь. Это оценка источника.",
-    "На предстоящую ночь вышел отдельный прогноз источника. Его оценка предварительная.",
-    "Вышел вечерний прогноз источника. К нему стоит относиться как к предварительной оценке.",
-)
-FOLLOWUP_INTRO = (
-    "Дополнение к вечерней сводке по Санкт-Петербургу и Ленинградской области.",
-    "Дополнение к вечерней сводке. Новые сообщения об оповещениях.",
-    "Дополнение к вечернему выпуску по Петербургу, Ленобласти и соседним регионам.",
 )
 
 
@@ -88,40 +70,64 @@ def is_followup(caption: str, evening: date) -> bool:
     return not dated or night_key("Прогноз обстановки " + heading[0][dated.start():], evening) is not None
 
 
-def read_notice(text: str) -> tuple[str, str] | None:
-    """Extract a single region and event type, discarding the original message."""
-    text = " ".join(text.casefold().replace("ё", "е").split())
-    if not text or NEGATIVE.search(text) or OPERATIONAL.search(text):
-        return None
-    names = [name for name, pattern in REGION_PATTERNS.items() if pattern.search(text)]
-    if len(names) != 1:
-        return None
-    if CLEAR.search(text):
-        return names[0], "сообщалось об отбое"
-    if WARNING.search(text):
-        return names[0], "сообщалось о предупреждении"
-    return None
+def compact(text: str) -> str:
+    return " ".join(text.split())
 
 
-def format_body(facts: dict[str, str], stamp: str, style: int, followup=False) -> str:
-    title = (FOLLOWUP_INTRO if followup else INTRO)[style]
-    lines = [title, f"Подборка сообщений по состоянию на {stamp} МСК."]
-    local = [f"{region} — {facts[region]}." for region in tuple(REGIONS)[:2] if region in facts]
-    nearby = [f"{region} — {facts[region]}." for region in tuple(REGIONS)[2:] if region in facts]
-    lines.append("\nСПб и Ленобласть\n" + ("\n".join(local) if local else "В подборке нет отдельных оповещений по СПб и ЛО."))
-    if nearby:
-        lines.append("\nСоседние регионы\n" + "\n".join(nearby))
-    if followup:
-        lines.append("\nВышло дополнение к вечернему прогнозу.")
-    else:
-        lines.append("\n" + SOURCE_NOTE[style])
-    return "\n".join(lines)
+def format_digest(digest, night: date, previous=()) -> str | None:
+    """Compose verified metadata around the model's editorial text."""
+    tomorrow = night + timedelta(days=1)
+    first_month = f" {MONTHS[night.month - 1]}" if night.month != tomorrow.month else ""
+    period = f"на ночь с {night.day}{first_month} на {tomorrow.day} {MONTHS[tomorrow.month - 1]}"
+    followup = bool(previous)
+    heading = f"{'Дополнение к сводке' if followup else 'Вечерняя сводка'} {period}"
+    previous_text = compact(" ".join(previous)).casefold()
+    blocks = []
+    if digest["sourceNote"] and compact(digest["sourceNote"]).casefold() not in previous_text:
+        blocks.append(digest["sourceNote"])
+    if digest["authorityQuote"] and compact(digest["authorityQuote"]).casefold() not in previous_text:
+        quote = digest["authorityQuote"].rstrip(".")
+        blocks.append(f'Канал приводит цитату ведомства «{digest["quotedAuthority"]}» — «{quote}».')
+    if digest["recommendations"] and compact(digest["recommendations"]).casefold() not in previous_text:
+        if blocks:
+            blocks[-1] += " " + digest["recommendations"]
+        else:
+            blocks.append(digest["recommendations"])
+    if followup and not blocks:
+        return None
+    if not followup:
+        existing = " ".join(blocks)
+        missing = []
+        uncertain = []
+        explicit = []
+        for key, label, genitive, pattern in LOCAL_REGIONS:
+            state = digest[key]
+            if state == "mentioned" and not pattern.search(existing):
+                explicit.append(label)
+            elif state == "absent":
+                missing.append(genitive)
+            elif state == "unclear":
+                uncertain.append(genitive)
+        mentions = []
+        if explicit:
+            mentions.append("В публикации прямо " + ("упоминаются " if len(explicit) > 1 else "упоминается ")
+                            + " и ".join(explicit) + ".")
+        if missing:
+            mentions.append("В гражданской части нет отдельных упоминаний " + " и ".join(missing) + ".")
+        if uncertain:
+            mentions.append("По читаемым материалам не удалось проверить упоминания " + " и ".join(uncertain) + ".")
+        if mentions:
+            blocks.append(" ".join(mentions))
+    body = "\n\n".join([heading, *blocks])
+    render(body)
+    return body
 
 
 def render(body: str) -> str:
     body = body.strip().lstrip("⚪️🔴🟡🟢 ").strip()
     if not body or len(body) > 3000:
         raise ValueError("Текст должен содержать от 1 до 3000 символов.")
-    if OPERATIONAL.search(body) or re.search(r"\d\s*%|https?://|t\.me/", body):
-        raise ValueError("Убери из черновика оперативные детали, проценты и внешние ссылки.")
+    if (OPERATIONAL.search(body) or REASSURANCE.search(body) or ATTACK_PREDICTION.search(body)
+            or re.search(r"\d\s*%|https?://|t\.me/", body, re.I)):
+        raise ValueError("Убери оперативные детали, оценки угрозы и внешние ссылки.")
     return f"⚪ {body}\n\n{FOOTER}"

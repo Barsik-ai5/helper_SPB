@@ -42,21 +42,29 @@ class Store:
             (night,),
         ).fetchone() is not None
 
-    def put_draft(self, night, post_id, fingerprint, facts, stamp, body, style):
+    def put_draft(self, night, post_id, fingerprint, stamp, body, *, state="ready"):
         with self.db:
+            # Retain the legacy columns so existing draft and delivery databases need no migration.
             self.db.execute("""
-                INSERT INTO drafts VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'ready')
+                INSERT INTO drafts VALUES (?, ?, ?, '{}', ?, ?, 0, 1, ?)
                 ON CONFLICT(night) DO UPDATE SET post_id=excluded.post_id,
                 fingerprint=excluded.fingerprint, facts=excluded.facts, stamp=excluded.stamp,
-                body=excluded.body, style=excluded.style, version=drafts.version+1, state='ready'
-            """, (night, post_id, fingerprint, json.dumps(facts, ensure_ascii=False), stamp, body, style))
+                body=excluded.body, style=excluded.style, version=drafts.version+1, state=excluded.state
+            """, (night, post_id, fingerprint, stamp, body, state))
         return self.draft(night)
 
-    def edit(self, night, body, style, state="ready"):
+    def prior_followups(self, night, post_id):
+        rows = self.db.execute(
+            "SELECT body FROM drafts WHERE night LIKE ? AND post_id < ? AND state='ready' ORDER BY post_id",
+            (night + "~%", post_id),
+        )
+        return [row["body"] for row in rows]
+
+    def edit(self, night, body, state="ready"):
         with self.db:
             self.db.execute(
-                "UPDATE drafts SET body=?, style=?, state=?, version=version+1 WHERE night=?",
-                (body, style, state, night),
+                "UPDATE drafts SET body=?, state=?, version=version+1 WHERE night=?",
+                (body, state, night),
             )
         return self.draft(night)
 
